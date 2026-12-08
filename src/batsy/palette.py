@@ -1,4 +1,4 @@
-"""Dynamic theme and Ryoku/Matugen desktop palette integration."""
+"""Dynamic theme and wallpaper/palette integration (Ryoku, Pywal, Matugen, Wallust, swww, hyprpaper)."""
 
 from __future__ import annotations
 
@@ -6,8 +6,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
+import subprocess
 import time
-from typing import NamedTuple
+from typing import Any, NamedTuple, Optional
+from urllib.parse import unquote
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +66,177 @@ def hex_to_rgb(hex_str: str) -> tuple[int, int, int] | None:
     return None
 
 
+def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{max(0, min(255, rgb[0])):02x}{max(0, min(255, rgb[1])):02x}{max(0, min(255, rgb[2])):02x}"
+
+
+def extract_palette_from_json(data: dict[str, Any]) -> dict[str, str]:
+    """Normalize flat (Ryoku), Pywal, Wallust, or nested Matugen JSON into a flat palette dict."""
+    out: dict[str, str] = {}
+
+    # 1. Flat string entries (Ryoku / simple Matugen / custom JSON)
+    for k, v in data.items():
+        if isinstance(v, str) and hex_to_rgb(v):
+            out[k] = v
+
+    # 2. Pywal / Wallust nested format: {"special": {...}, "colors": {"color0": ...}}
+    special = data.get("special")
+    if isinstance(special, dict):
+        if isinstance(special.get("background"), str) and "background" not in out:
+            out["background"] = special["background"]
+            out.setdefault("surface", special["background"])
+        if isinstance(special.get("foreground"), str) and "onSurface" not in out:
+            out["onSurface"] = special["foreground"]
+
+    colors = data.get("colors")
+    if isinstance(colors, dict):
+        # Matugen v2 style: {"colors": {"dark": {"primary": "#..."}, "light": {...}}}
+        dark_block = colors.get("dark")
+        if isinstance(dark_block, dict):
+            for k, v in dark_block.items():
+                if isinstance(v, str) and hex_to_rgb(v):
+                    out.setdefault(k, v)
+        else:
+            # Matugen v1 style: {"colors": {"primary": {"dark": "#..."}, ...}}
+            # or Pywal style: {"colors": {"color0": "#...", "color1": "#...", ...}}
+            for k, v in colors.items():
+                if isinstance(v, str) and hex_to_rgb(v):
+                    out.setdefault(k, v)
+                elif isinstance(v, dict):
+                    val = v.get("dark") or v.get("default") or v.get("light")
+                    if isinstance(val, str) and hex_to_rgb(val):
+                        out.setdefault(k, val)
+
+    # Map Pywal/Wallust color slots if primary/background aren't explicitly set
+    if "primary" not in out:
+        for slot in ("color4", "color5", "color2", "color1", "color6"):
+            if slot in out:
+                out["primary"] = out[slot]
+                break
+    if "background" not in out and "color0" in out:
+        out["background"] = out["color0"]
+    if "surface" not in out and "background" in out:
+        out["surface"] = out["background"]
+    if "onSurface" not in out and "color7" in out:
+        out["onSurface"] = out["color7"]
+
+    return out
+
+
+def detect_active_wallpaper_path() -> Optional[Path]:
+    """Best-effort detection of the current wallpaper image across common Wayland/Linux tools."""
+    # 1. swww (popular on Hyprland/Wayland)
+    try:
+        res = subprocess.run(["swww", "query"], capture_output=True, text=True, timeout=0.3)
+        if res.returncode == 0 and res.stdout:
+            m = re.search(r"image:\s*(.+)", res.stdout)
+            if m:
+                p = Path(m.group(1).strip()).expanduser()
+                if p.is_file():
+                    return p
+    except Exception:
+        pass
+
+    # 2. hyprpaper (Hyprland native)
+    try:
+        res = subprocess.run(
+            ["hyprctl", "hyprpaper", "listactive"], capture_output=True, text=True, timeout=0.3
+        )
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                if "=" in line:
+                    p = Path(line.split("=", 1)[1].strip()).expanduser()
+                    if p.is_file():
+                        return p
+    except Exception:
+        pass
+
+    # 3. GNOME / GTK gsettings
+    for key in ("picture-uri-dark", "picture-uri"):
+        try:
+            res = subprocess.run(
+                ["gsettings", "get", "org.gnome.desktop.background", key],
+                capture_output=True,
+                text=True,
+                timeout=0.3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                uri = res.stdout.strip().strip("'\"")
+                if uri.startswith("file://"):
+                    uri = unquote(uri[7:])
+                p = Path(uri).expanduser()
+                if p.is_file():
+                    return p
+        except Exception:
+            pass
+
+    return None
+
+
+def extract_palette_from_image(image_path: Path) -> Optional[dict[str, str]]:
+    """Extract a dark surface and vibrant accent palette directly from a wallpaper image."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(image_path) as im:
+            small = im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+            arr = np.asarray(small, dtype=np.float32).reshape(-1, 3)
+
+        if arr.size == 0:
+            return None
+
+        # Compute per-pixel brightness (max channel) and chroma (max - min)
+        cmax = arr.max(axis=1)
+        cmin = arr.min(axis=1)
+        chroma = cmax - cmin
+        sat = np.where(cmax > 1.0, chroma / cmax, 0.0)
+
+        # Pick vibrant mid-to-bright pixels for the accent / wing color
+        vivid_mask = (sat >= 0.25) & (cmax >= 70.0) & (cmax <= 245.0)
+        if np.any(vivid_mask):
+            vivid = arr[vivid_mask]
+            # Favor the upper-saturation half of vivid pixels
+            vivid_sat = sat[vivid_mask]
+            top_mask = vivid_sat >= np.percentile(vivid_sat, 60)
+            accent_arr = vivid[top_mask] if np.any(top_mask) else vivid
+            accent = tuple(int(round(v)) for v in np.median(accent_arr, axis=0))
+        else:
+            # Grayscale/muted wallpaper fallback
+            accent = tuple(int(round(v)) for v in np.clip(np.median(arr, axis=0), 90, 200))
+
+        # Derive a dark, subtly tinted surface color for menus & bat body
+        mean_rgb = np.mean(arr, axis=0)
+        surface_rgb = (
+            max(14, min(36, int(round(mean_rgb[0] * 0.14 + 12)))),
+            max(14, min(36, int(round(mean_rgb[1] * 0.14 + 12)))),
+            max(14, min(38, int(round(mean_rgb[2] * 0.14 + 14)))),
+        )
+        container_rgb = (
+            min(255, surface_rgb[0] + 18),
+            min(255, surface_rgb[1] + 18),
+            min(255, surface_rgb[2] + 20),
+        )
+
+        primary_hex = rgb_to_hex(accent)
+        surface_hex = rgb_to_hex(surface_rgb)
+        container_hex = rgb_to_hex(container_rgb)
+
+        return {
+            "background": surface_hex,
+            "surface": surface_hex,
+            "surfaceContainerLowest": surface_hex,
+            "surfaceContainerLow": container_hex,
+            "surfaceContainer": container_hex,
+            "primary": primary_hex,
+            "onSurface": "#e2e4e6",
+            "onSurfaceVariant": "#a8adb0",
+        }
+    except Exception as err:
+        _LOGGER.debug("Could not extract palette from wallpaper %s: %s", image_path, err)
+        return None
+
+
 DEFAULT_RYOKU_PALETTE: dict[str, str] = {
     "background": "#101315",
     "surface": "#101315",
@@ -93,35 +267,86 @@ class PaletteManager:
         self._palette_path = self._find_palette_path()
         self._last_mtime: float = 0.0
         self._last_check_time: float = 0.0
+        self._last_wall_check_time: float = 0.0
+        self._cached_wall_path: Optional[Path] = None
         self._cached_theme: ColorTheme = PRESET_THEMES["classic"]
         self._raw_palette: dict[str, str] = {}
 
     def _find_palette_path(self) -> Path:
+        env_path = os.environ.get("BATSY_PALETTE_PATH")
+        if env_path:
+            p = Path(env_path).expanduser()
+            if p.exists():
+                return p
+
         cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-        candidate = cache_home / "ryoku" / "colors.json"
-        if candidate.exists():
-            return candidate
-        candidate2 = cache_home / "ryogami" / "colors.json"
-        if candidate2.exists():
-            return candidate2
-        return candidate
+        candidates = [
+            cache_home / "ryoku" / "colors.json",
+            cache_home / "ryogami" / "colors.json",
+            cache_home / "wal" / "colors.json",
+            cache_home / "matugen" / "colors.json",
+            cache_home / "wallust" / "colors.json",
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return candidate
+        return candidates[0]
 
     def get_palette_mtime(self) -> float:
         return self._last_mtime
 
-    def get_ryoku_palette(self) -> dict[str, str]:
+    def _refresh_palette_data(self) -> bool:
+        """Refresh self._raw_palette from JSON palette file or active wallpaper image.
+
+        Returns True if a valid dynamic palette is loaded.
+        """
         now = time.monotonic()
-        if (now - self._last_check_time) >= 1.0 or not self._raw_palette:
-            self._last_check_time = now
+        if (now - self._last_check_time) < 1.0 and self._raw_palette:
+            return True
+        self._last_check_time = now
+
+        # Re-discover palette file if current path doesn't exist
+        if not self._palette_path.exists():
+            self._palette_path = self._find_palette_path()
+
+        # 1. Try JSON palette file (Ryoku, Pywal, Matugen, Wallust, or BATSY_PALETTE_PATH)
+        if self._palette_path.exists():
             try:
                 mtime = self._palette_path.stat().st_mtime
-                if mtime != self._last_mtime or not self._raw_palette:
-                    self._last_mtime = mtime
-                    data = json.loads(self._palette_path.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        self._raw_palette = data
+                if mtime == self._last_mtime and self._raw_palette:
+                    return True
+                data = json.loads(self._palette_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    parsed = extract_palette_from_json(data)
+                    if parsed:
+                        self._last_mtime = mtime
+                        self._raw_palette = parsed
+                        return True
             except Exception as err:
                 _LOGGER.debug("Could not read palette from %s: %s", self._palette_path, err)
+
+        # 2. Fallback: sample active wallpaper directly (swww, hyprpaper, gsettings)
+        if (now - self._last_wall_check_time) >= 5.0 or not self._raw_palette:
+            self._last_wall_check_time = now
+            wall_path = detect_active_wallpaper_path()
+            if wall_path is not None:
+                try:
+                    mtime = wall_path.stat().st_mtime
+                    if wall_path == self._cached_wall_path and mtime == self._last_mtime and self._raw_palette:
+                        return True
+                    extracted = extract_palette_from_image(wall_path)
+                    if extracted:
+                        self._cached_wall_path = wall_path
+                        self._last_mtime = mtime
+                        self._raw_palette = extracted
+                        return True
+                except Exception as err:
+                    _LOGGER.debug("Could not stat wallpaper %s: %s", wall_path, err)
+
+        return bool(self._raw_palette)
+
+    def get_ryoku_palette(self) -> dict[str, str]:
+        self._refresh_palette_data()
 
         pal = dict(DEFAULT_RYOKU_PALETTE)
         for k, v in self._raw_palette.items():
@@ -166,45 +391,37 @@ class PaletteManager:
         return self._resolve_wallpaper_theme()
 
     def _resolve_wallpaper_theme(self) -> ColorTheme:
-        now = time.monotonic()
-        if (now - self._last_check_time) < 1.0 and self._cached_theme.name == "wallpaper":
+        prev_mtime = self._last_mtime
+        has_palette = self._refresh_palette_data()
+        if not has_palette:
+            return PRESET_THEMES["classic"]
+
+        if self._last_mtime == prev_mtime and self._cached_theme.name == "wallpaper":
             return self._cached_theme
-        self._last_check_time = now
 
-        try:
-            mtime = self._palette_path.stat().st_mtime
-            if mtime == self._last_mtime and self._cached_theme.name == "wallpaper":
-                return self._cached_theme
-            self._last_mtime = mtime
-            data = json.loads(self._palette_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                self._raw_palette = data
-                primary_hex = data.get("primary") or data.get("color1")
-                bg_hex = data.get("background") or data.get("color0")
+        data = self._raw_palette
+        primary_hex = data.get("primary") or data.get("color1")
+        bg_hex = data.get("background") or data.get("surface") or data.get("color0")
 
-                wings_rgb = hex_to_rgb(primary_hex) or (84, 85, 107)
-                body_rgb = (32, 32, 32)
-                if bg_hex:
-                    parsed_bg = hex_to_rgb(bg_hex)
-                    if parsed_bg:
-                        # Keep body dark but subtly influenced by background tint
-                        body_rgb = (
-                            max(18, min(45, (parsed_bg[0] + 32) // 2)),
-                            max(18, min(45, (parsed_bg[1] + 32) // 2)),
-                            max(18, min(45, (parsed_bg[2] + 32) // 2)),
-                        )
-
-                self._cached_theme = ColorTheme(
-                    name="wallpaper",
-                    body=body_rgb,
-                    wings=wings_rgb,
-                    eyes=(255, 255, 255),
+        wings_rgb = hex_to_rgb(primary_hex) or (84, 85, 107)
+        body_rgb = (32, 32, 32)
+        if bg_hex:
+            parsed_bg = hex_to_rgb(bg_hex)
+            if parsed_bg:
+                # Keep body dark but subtly influenced by background tint
+                body_rgb = (
+                    max(18, min(45, (parsed_bg[0] + 32) // 2)),
+                    max(18, min(45, (parsed_bg[1] + 32) // 2)),
+                    max(18, min(45, (parsed_bg[2] + 32) // 2)),
                 )
-                return self._cached_theme
-        except Exception as err:
-            _LOGGER.debug("Could not read palette from %s: %s", self._palette_path, err)
 
-        return PRESET_THEMES["classic"]
+        self._cached_theme = ColorTheme(
+            name="wallpaper",
+            body=body_rgb,
+            wings=wings_rgb,
+            eyes=(255, 255, 255),
+        )
+        return self._cached_theme
 
     def ensure_phone_theme_css(self, theme: ColorTheme | None = None) -> None:
         """Injects or updates dynamic GTK4 CSS for phone notifications matching Batsy & wallpaper."""

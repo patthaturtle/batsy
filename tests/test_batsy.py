@@ -104,6 +104,70 @@ class TestPalette(unittest.TestCase):
         t2 = manager.get_theme("wallpaper")
         self.assertEqual(t1, t2)
 
+    def test_pywal_and_matugen_json_extraction(self) -> None:
+        from batsy.palette import extract_palette_from_json
+
+        # Pywal format
+        pywal = {
+            "special": {"background": "#12141a", "foreground": "#e0e4ec"},
+            "colors": {"color0": "#12141a", "color4": "#5ea2ff", "color7": "#e0e4ec"},
+        }
+        p_wal = extract_palette_from_json(pywal)
+        self.assertEqual(p_wal["primary"], "#5ea2ff")
+        self.assertEqual(p_wal["background"], "#12141a")
+        self.assertEqual(p_wal["onSurface"], "#e0e4ec")
+
+        # Matugen v2 nested dark format
+        matugen_v2 = {
+            "colors": {
+                "dark": {"primary": "#ffb5a0", "surface": "#181412", "onSurface": "#f0e8e4"},
+                "light": {"primary": "#802010"},
+            }
+        }
+        p_mat2 = extract_palette_from_json(matugen_v2)
+        self.assertEqual(p_mat2["primary"], "#ffb5a0")
+        self.assertEqual(p_mat2["surface"], "#181412")
+
+        # Matugen v1 per-key nested format
+        matugen_v1 = {
+            "colors": {
+                "primary": {"dark": "#90d5a0", "light": "#104020"},
+                "surface": {"dark": "#101812"},
+            }
+        }
+        p_mat1 = extract_palette_from_json(matugen_v1)
+        self.assertEqual(p_mat1["primary"], "#90d5a0")
+        self.assertEqual(p_mat1["surface"], "#101812")
+
+    def test_direct_wallpaper_image_extraction(self) -> None:
+        from unittest.mock import patch
+        from PIL import Image
+        from batsy.palette import extract_palette_from_image
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            wall_path = Path(tmp_dir) / "wallpaper.png"
+            # Create a vibrant purple/magenta test wallpaper
+            im = Image.new("RGB", (64, 64), (180, 60, 220))
+            im.save(wall_path)
+
+            pal = extract_palette_from_image(wall_path)
+            self.assertIsNotNone(pal)
+            primary_rgb = hex_to_rgb(pal["primary"])
+            self.assertIsNotNone(primary_rgb)
+            # Accent should closely match our vibrant purple wallpaper
+            self.assertGreater(primary_rgb[0], 150)
+            self.assertLess(primary_rgb[1], 90)
+            self.assertGreater(primary_rgb[2], 190)
+
+            # Verify PaletteManager falls back to direct image sampling when no JSON exists
+            mgr = PaletteManager()
+            mgr._palette_path = Path(tmp_dir) / "nonexistent.json"
+            with patch("batsy.palette.detect_active_wallpaper_path", return_value=wall_path), \
+                 patch.object(mgr, "_find_palette_path", return_value=mgr._palette_path):
+                theme = mgr.get_theme("wallpaper")
+                self.assertEqual(theme.name, "wallpaper")
+                self.assertGreater(theme.wings[2], 190)
+
 
 class TestSprites(unittest.TestCase):
     def setUp(self) -> None:

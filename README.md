@@ -28,7 +28,8 @@ Inspired by the [CodeTap Pixel Bat Animation](https://codetap.org/project/pixel-
   - **KDE Connect Support** (optional): View phone status/battery, ring your phone, send clipboard text, and reply to incoming notifications directly beside Batsy.
   - **Update Checker**: Built-in **Check Update** button in Settings to check GitHub for newer releases.
 - **Themes**:
-  - `Wallpaper` (reads Matugen/Ryoku palette if available), `Classic`, `Vampire`, and `Ghost`.
+  - `Wallpaper`: Automatically tints Batsy and his menu from **Pywal**, **Matugen**, **Wallust**, **Ryoku**, `BATSY_PALETTE_PATH`, or directly from your active wallpaper image (`swww`, `hyprpaper`, or `gsettings`).
+  - Also includes `Classic`, `Vampire`, and `Ghost` presets.
 
 ---
 

@@ -1637,6 +1637,73 @@ class TestUpdater(unittest.TestCase):
         self.assertIn("Up to date", menu.update_status_lbl.get_text())
         self.assertFalse(menu.update_open_btn.get_visible())
 
+    def test_apply_update_git_and_tarball(self) -> None:
+        import io
+        import tarfile
+        from unittest.mock import MagicMock, patch
+        from batsy.updater import apply_update
+
+        # 1. Git clone path uses git pull --ff-only
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / ".git").mkdir()
+            mock_proc = MagicMock(returncode=0, stdout="Updating...", stderr="")
+            with patch("subprocess.run", return_value=mock_proc) as mock_run:
+                res = apply_update("v1.1.1", project_root=root)
+                self.assertTrue(res.success)
+                self.assertTrue(res.restart_required)
+                mock_run.assert_called_once()
+                self.assertIn("pull", mock_run.call_args[0][0])
+
+        # 2. Non-git path downloads and extracts release tarball while preserving config.json
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "config.json").write_text('{"scale": 3}', encoding="utf-8")
+
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                payload = b'__version__ = "1.1.1"\n'
+                info = tarfile.TarInfo(name="batsy-1.1.1/src/batsy/__init__.py")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            tar_bytes = buf.getvalue()
+
+            cm = MagicMock()
+            resp = MagicMock()
+            resp.read.return_value = tar_bytes
+            cm.__enter__.return_value = resp
+            cm.__exit__.return_value = False
+
+            with patch("urllib.request.urlopen", return_value=cm):
+                res = apply_update("v1.1.1", project_root=root)
+                self.assertTrue(res.success)
+                self.assertTrue(res.restart_required)
+                self.assertEqual((root / "config.json").read_text(encoding="utf-8"), '{"scale": 3}')
+                self.assertIn("1.1.1", (root / "src" / "batsy" / "__init__.py").read_text(encoding="utf-8"))
+
+    def test_menu_apply_update_restarts_on_success(self) -> None:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk
+        from unittest.mock import patch
+        from batsy.menu import CompanionMenu
+        from batsy.updater import UpdateApplyResult
+
+        quit_called = []
+        parent = Gtk.Box()
+        menu = CompanionMenu(
+            parent_widget=parent,
+            on_change_mode=lambda m: None,
+            on_change_scale=lambda s: None,
+            on_change_theme=lambda t: None,
+            on_action=lambda a: None,
+            on_quit=lambda: quit_called.append(True),
+        )
+        with patch("batsy.menu.schedule_restart") as mock_restart:
+            menu._on_update_applied(UpdateApplyResult(success=True, message="Updated", restart_required=True))
+            mock_restart.assert_called_once()
+            self.assertEqual(quit_called, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

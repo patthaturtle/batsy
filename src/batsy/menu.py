@@ -13,7 +13,13 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 from batsy import __version__
 from batsy.config import BatConfig
 from batsy.palette import PaletteManager, build_menu_css, ensure_menu_css
-from batsy.updater import UpdateCheckResult, check_latest_release_async
+from batsy.updater import (
+    UpdateApplyResult,
+    UpdateCheckResult,
+    apply_update_async,
+    check_latest_release_async,
+    schedule_restart,
+)
 
 
 def _ensure_menu_css(palette_mgr: PaletteManager | None = None) -> None:
@@ -48,6 +54,7 @@ class CompanionMenu:
         self.palette_mgr.ensure_menu_css()
 
         self.get_active_state = get_active_state
+        self._on_quit = on_quit
         self.config = config
         self.on_update_setting = on_update_setting
         self.on_preview_sentry = on_preview_sentry
@@ -406,11 +413,13 @@ class CompanionMenu:
         update_row.append(self.update_status_lbl)
 
         self._latest_release_url: Optional[str] = None
-        self.update_open_btn = Gtk.Button(label="Download")
+        self._latest_tag_name: Optional[str] = None
+        self.update_open_btn = Gtk.Button(label="Update")
         self.update_open_btn.add_css_class("batsy-preview-btn")
         self.update_open_btn.set_valign(Gtk.Align.CENTER)
+        self.update_open_btn.set_tooltip_text("Download, install, and restart Batsy")
         self.update_open_btn.set_visible(False)
-        self.update_open_btn.connect("clicked", lambda _: self._on_open_release_clicked())
+        self.update_open_btn.connect("clicked", lambda _: self._on_apply_update_clicked())
         update_row.append(self.update_open_btn)
 
         self.update_check_btn = Gtk.Button(label="Check Update")
@@ -490,29 +499,39 @@ class CompanionMenu:
         self.update_check_btn.set_sensitive(True)
         if result.status == "update_available" and result.latest_version:
             self._latest_release_url = result.release_url
+            self._latest_tag_name = result.tag_name or f"v{result.latest_version}"
             self.update_status_lbl.set_text(f"v{result.latest_version} available")
+            self.update_open_btn.set_sensitive(True)
             self.update_open_btn.set_visible(True)
         elif result.status == "up_to_date":
             self._latest_release_url = result.release_url
+            self._latest_tag_name = result.tag_name
             self.update_status_lbl.set_text(f"Up to date (v{result.current_version})")
             self.update_open_btn.set_visible(False)
         else:
             self.update_status_lbl.set_text("Update check failed")
             self.update_open_btn.set_visible(False)
 
-    def _on_open_release_clicked(self) -> None:
-        if not self._latest_release_url:
+    def _on_apply_update_clicked(self) -> None:
+        if not self._latest_tag_name:
             return
-        self.popover.popdown()
-        try:
-            import subprocess
-            subprocess.Popen(["xdg-open", self._latest_release_url])
-        except Exception:
-            try:
-                import webbrowser
-                webbrowser.open(self._latest_release_url)
-            except Exception:
-                pass
+        self.update_check_btn.set_sensitive(False)
+        self.update_open_btn.set_sensitive(False)
+        self.update_status_lbl.set_text("Updating...")
+        apply_update_async(self._latest_tag_name, self._on_update_applied)
+
+    def _on_update_applied(self, result: UpdateApplyResult) -> None:
+        if result.success:
+            self.update_status_lbl.set_text("Restarting...")
+            self.popover.popdown()
+            schedule_restart()
+            if self._on_quit:
+                self._on_quit()
+        else:
+            self.update_check_btn.set_sensitive(True)
+            self.update_open_btn.set_sensitive(True)
+            self.update_status_lbl.set_text("Update failed")
+            self.update_status_lbl.set_tooltip_text(result.message)
 
     @staticmethod
     def _create_section_label(text: str) -> Gtk.Label:

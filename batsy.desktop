@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Batsy
+Comment=Interactive pixel bat desktop companion for Wayland and Hyprland
+Exec=batsy
+Icon=batsy
+Terminal=false
+Categories=Utility;Amusement;
+Keywords=bat;pet;companion;wayland;hyprland;
+StartupNotify=false

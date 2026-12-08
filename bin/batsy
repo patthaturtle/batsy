@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Ensure gtk4-layer-shell is preloaded before libwayland
+if [[ -z "${LD_PRELOAD:-}" ]]; then
+    for lib in \
+        /usr/lib/libgtk4-layer-shell.so* \
+        /usr/lib64/libgtk4-layer-shell.so* \
+        /usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so* \
+        /usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so*; do
+        if [[ -f "$lib" ]]; then
+            export LD_PRELOAD="$lib"
+            break
+        fi
+    done
+fi
+
+TARGET="${BASH_SOURCE[0]}"
+while [[ -L "$TARGET" ]]; do
+    DIR="$(cd -P "$(dirname "$TARGET")" >/dev/null 2>&1 && pwd)"
+    TARGET="$(readlink "$TARGET")"
+    [[ "$TARGET" != /* ]] && TARGET="$DIR/$TARGET"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$TARGET")" >/dev/null 2>&1 && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
+exec python3 -m batsy "$@"

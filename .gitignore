@@ -1,0 +1,20 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# User runtime state & local config
+config.json
+sleep_state.json
+
+# Virtual environments & editor files
+.venv/
+venv/
+.vscode/
+.idea/
+*.swp
+.DS_Store
